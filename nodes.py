@@ -1,5 +1,6 @@
 import json
 import random
+import re
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -37,19 +38,69 @@ def _prepare_indexed_inputs(images, palette, index_maps):
             index_maps.to(device=images.device, dtype=torch.long))
 
 
-def _parse_operations(operations):
+_SHORT_COLOR = re.compile(r"(\d+)\s*[=:]\s*(#[0-9a-fA-F]{6}|#[0-9a-fA-F]{3})")
+_SHORT_FILL = re.compile(r"(\d+)\s*=\s*(\d+)")
+
+
+def _parse_operations(operations, short_form):
+    """A JSON list, or one short operation per line (see README)."""
     if not isinstance(operations, str):
         raise ValueError("operations must be a JSON list.")
+    # Shipped workflows disable example operations with a leading ## line comment.
+    lines = [line.strip() for line in operations.splitlines() if not line.lstrip().startswith("##")]
+    text = "\n".join(lines).strip()
+    if text and text[0] not in "[{":
+        result = []
+        for line in filter(None, lines):
+            for part in filter(None, (part.strip() for part in line.split(","))):
+                result.append(short_form(part))
+        return result
     try:
-        # Shipped workflows disable example operations with a leading ## line comment.
-        active_lines = "\n".join(line for line in operations.splitlines()
-                                 if not line.lstrip().startswith("##"))
-        result = json.loads(active_lines.strip() or "[]")
+        result = json.loads(text or "[]")
     except ValueError as exc:
         raise ValueError(f"operations contains invalid JSON: {exc}") from exc
     if not isinstance(result, list) or any(not isinstance(op, dict) for op in result):
         raise ValueError("operations must be a JSON list of objects.")
     return result
+
+
+def _short_color(text):
+    match = _SHORT_COLOR.fullmatch(text)
+    if not match:
+        raise ValueError(f"operations: cannot read {text!r}; write number = color, e.g. 0 = #ff8800, or a JSON list.")
+    return {"index": int(match[1]), "color": match[2]}
+
+
+def _short_fill(text):
+    match = _SHORT_FILL.fullmatch(text)
+    if not match:
+        raise ValueError(f"operations: cannot read {text!r}; write B = A to paint color B with color A, e.g. 1 = 0, or a JSON list.")
+    return {"A": int(match[2]), "B": int(match[1])}
+
+
+def _hex_color(value):
+    digits = value[1:] if value.startswith("#") else ""
+    if len(digits) == 3:
+        digits = "".join(digit * 2 for digit in digits)
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", digits):
+        raise ValueError(f"operations.color must be a hex color such as #ff8800, not {value!r}.")
+    return [int(digits[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+
+
+_RGB_TO_LMS = ((0.4122214708, 0.5363325363, 0.0514459929),
+               (0.2119034982, 0.6806995451, 0.1073969566),
+               (0.0883024619, 0.2817188376, 0.6299787005))
+_LMS_TO_LAB = ((0.2104542553, 0.7936177850, -0.0040720468),
+               (1.9779984951, -2.4285922050, 0.4505937099),
+               (0.0259040371, 0.7827717662, -0.8086757660))
+
+
+def _rgb_to_oklab(rgb):
+    """sRGB to Oklab, where distances follow how different colors look."""
+    rgb = rgb.float().clamp(0, 1)
+    linear = torch.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    lms = (linear @ rgb.new_tensor(_RGB_TO_LMS).T).clamp_min(0) ** (1 / 3)
+    return lms @ rgb.new_tensor(_LMS_TO_LAB).T
 
 
 def _color_index(value, count, name):
@@ -59,6 +110,8 @@ def _color_index(value, count, name):
 
 
 def _color_triplet(value, palette, name):
+    if name == "operations.color" and isinstance(value, str):
+        value = _hex_color(value)
     if (not isinstance(value, list) or len(value) != 3
             or any(type(component) not in (int, float) for component in value)):
         raise ValueError(f"{name} must contain three numbers between 0 and 1.")
@@ -97,6 +150,10 @@ class ColorshiftColorNode:
                 "sampling_rate": ("FLOAT", {"default": 0.25, "min": 0.01, "max": 0.5}),
                 "n_init": ("INT", {"default": 3, "min": 1, "max": 10}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
+                "color_space": (["rgb", "oklab"], {
+                    "default": "rgb",
+                    "tooltip": "How colors are compared. rgb keeps earlier results; oklab groups colors by how different they look.",
+                }),
             },
         }
 
@@ -106,7 +163,7 @@ class ColorshiftColorNode:
     CATEGORY = "Image/Color"
 
     @torch.no_grad()
-    def process(self, images, color_count, lock_masks=None, palette_override=None, font_size=20, sampling_rate=0.25, n_init=3, seed=0):
+    def process(self, images, color_count, lock_masks=None, palette_override=None, font_size=20, sampling_rate=0.25, n_init=3, seed=0, color_space="rgb"):
         _validate_images(images)
         if type(color_count) is not int or not 2 <= color_count <= 64:
             raise ValueError("color_count must be an integer between 2 and 64.")
@@ -114,13 +171,16 @@ class ColorshiftColorNode:
             raise ValueError("sampling_rate must be between 0.01 and 0.5.")
         if type(n_init) is not int or not 1 <= n_init <= 10:
             raise ValueError("n_init must be an integer between 1 and 10.")
+        if color_space not in ("rgb", "oklab"):
+            raise ValueError("color_space must be 'rgb' or 'oklab'.")
+        oklab = color_space == "oklab"
         batch_size, height, width, channels = images.shape
         pixels = images.reshape(batch_size, -1, 3)
 
         if palette_override is not None:
             _validate_palette(palette_override)
             palette = palette_override.to(device=images.device, dtype=torch.float32).clone()
-            labels = self._match_palette_batch(pixels, palette)
+            labels = self._match_palette_batch(pixels, palette, oklab)
         else:
             # Sample original pixels so resizing cannot invent intermediate colors.
             rng = np.random.default_rng(seed)
@@ -135,10 +195,18 @@ class ColorshiftColorNode:
                 centers = unique_colors
             else:
                 kmeans = KMeans(n_clusters=cluster_count, random_state=int(seed) % (2**32), n_init=n_init)
-                kmeans.fit(unique_colors, sample_weight=weights)
+                points = _rgb_to_oklab(torch.from_numpy(unique_colors)).numpy() if oklab else unique_colors
+                kmeans.fit(points, sample_weight=weights)
                 centers = kmeans.cluster_centers_
+                if oklab:
+                    # Each palette color is the mean of the colors it stands for.
+                    members = np.bincount(kmeans.labels_, weights=weights, minlength=cluster_count)
+                    centers = np.stack([
+                        np.bincount(kmeans.labels_, weights=weights * unique_colors[:, channel],
+                                    minlength=cluster_count) / members
+                        for channel in range(3)], axis=1)
             palette = torch.as_tensor(centers, device=images.device, dtype=torch.float32).clamp(0, 1)
-            labels = self._match_palette_batch(pixels, palette)
+            labels = self._match_palette_batch(pixels, palette, oklab)
 
             # ----- パレットの並び順を各クラスタの占有率が高い順に変更 -----
             # 全ラベルを1次元にまとめ、各クラスタの出現回数を計算
@@ -203,14 +271,18 @@ class ColorshiftColorNode:
         img_tensor = torch.from_numpy(np.array(img).astype(np.float32) / 255.0).unsqueeze(0)
         return img_tensor
 
-    def _match_palette_batch(self, pixels, palette):
+    def _match_palette_batch(self, pixels, palette, oklab=False):
         # Bound the temporary distance matrix, including for large override palettes.
         flat_pixels = pixels.reshape(-1, 3)
         palette = palette.to(device=pixels.device, dtype=torch.float32)
+        if oklab:
+            palette = _rgb_to_oklab(palette)
         chunk_size = max(1, min(65536, 4_194_304 // len(palette)))
         labels = torch.empty(len(flat_pixels), device=pixels.device, dtype=torch.long)
         for start in range(0, len(flat_pixels), chunk_size):
             chunk = flat_pixels[start:start + chunk_size].float()
+            if oklab:
+                chunk = _rgb_to_oklab(chunk)
             distances = torch.cdist(chunk, palette, compute_mode="donot_use_mm_for_euclid_dist")
             labels[start:start + chunk_size] = distances.argmin(dim=-1)
         return labels.reshape(pixels.shape[:-1])
@@ -337,7 +409,7 @@ class PaletteEditorNode:
 
         modified_palette = self.hsv_to_rgb(hsv_palette).clamp(0, 1)
         modified_palette[mask] = palette[mask]
-        for op in _parse_operations(operations):
+        for op in _parse_operations(operations, _short_color):
             idx = _color_index(op.get("index"), len(palette), "operations.index")
             if "color" not in op and "hsv" not in op:
                 raise ValueError("Each palette operation needs color or hsv.")
@@ -373,7 +445,7 @@ class CsCFill:
     def process(self, images, palette, index_maps, operations="[]"):
         palette, index_maps = _prepare_indexed_inputs(images, palette, index_maps)
         batch_size, height, width, channels = images.shape
-        ops = _parse_operations(operations)
+        ops = _parse_operations(operations, _short_fill)
         pairs = [(_color_index(op.get("A"), len(palette), "operations.A"),
                   _color_index(op.get("B"), len(palette), "operations.B")) for op in ops]
         if not ops:

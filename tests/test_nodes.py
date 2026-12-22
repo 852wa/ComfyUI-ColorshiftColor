@@ -8,6 +8,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+import nodes
 from nodes import ColorshiftColorNode, CsCFill, PaletteEditorNode
 
 
@@ -239,6 +240,55 @@ class RegressionTests(unittest.TestCase):
             preview = ColorshiftColorNode().generate_palette_preview(torch.ones(1, 3), size)
             return (preview[0, :, :100] < .5).any(-1).sum().item()
         self.assertGreater(ink(50), ink(10) * 4)
+
+    def test_short_color_operations_match_json(self):
+        expected = self.edit(operations='[{"index": 0, "color": [0, 1, 0]}, {"index": 1, "color": [1, 1, 0]}]')
+        for text in ('0 = #00ff00\n1 = #ff0', '0=#0F0, 1:#FFFF00,', '## note\n\n0 = #00ff00\n##0 = #000\n1 = #ffff00',
+                     '[{"index": 0, "color": "#00ff00"}, {"index": 1, "color": "#ff0"}]'):
+            with self.subTest(text=text):
+                for actual, reference in zip(self.edit(operations=text), expected):
+                    torch.testing.assert_close(actual, reference)
+
+    def test_short_fill_operations_match_json(self):
+        fill = CsCFill().process
+        for text, reference in (('1 = 0', '[{"A": 0, "B": 1}]'), ('0=1', '[{"A": 1, "B": 0}]')):
+            for actual, expected in zip(fill(self.images, self.palette, self.labels, text),
+                                        fill(self.images, self.palette, self.labels, reference)):
+                torch.testing.assert_close(actual, expected)
+
+    def test_invalid_short_operations_explain_the_form(self):
+        for text in ('0', '0 = red', '0 = #12345', '-1 = #000000', '9 = #000000',
+                     '[{"index": 0, "color": "red"}]', '[{"index": 0, "hsv": "#ffffff"}]'):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'operations'):
+                self.edit(operations=text)
+        for text in ('0 = #ff0000', '0', '5 = 0'):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'operations'):
+                CsCFill().process(self.images, self.palette, self.labels, text)
+
+    def test_oklab_reference_colors(self):
+        colors = torch.tensor([[1., 1., 1.], [0., 0., 0.], [1., 0., 0.], [0., 0., 1.]])
+        expected = torch.tensor([[1., 0., 0.], [0., 0., 0.], [.62796, .22486, .12585], [.45201, -.03246, -.31153]])
+        torch.testing.assert_close(nodes._rgb_to_oklab(colors), expected, atol=2e-4, rtol=0)
+
+    def test_oklab_separates_dark_colors_that_rgb_merges(self):
+        # Two clearly different darks and two nearly equal brights, three colors.
+        colors = torch.tensor([[0., 0., 0.], [.16, .16, .16], [.98, .95, .65], [.98, .95, .98]])
+        image = colors.repeat(1024, 1).reshape(1, 64, 64, 3)
+        distinct = {}
+        for space in ('rgb', 'oklab'):
+            output, palette, labels, _ = ColorshiftColorNode().process(image, 3, color_space=space)
+            torch.testing.assert_close(output, palette[labels])
+            distinct[space] = labels[0, 0, 0] != labels[0, 0, 1]
+        self.assertFalse(distinct['rgb'])
+        self.assertTrue(distinct['oklab'])
+
+    def test_color_space_defaults_to_earlier_results(self):
+        image = torch.rand(1, 24, 24, 3, generator=torch.Generator().manual_seed(2))
+        for actual, expected in zip(ColorshiftColorNode().process(image, 6),
+                                    ColorshiftColorNode().process(image, 6, color_space='rgb')):
+            torch.testing.assert_close(actual, expected)
+        with self.assertRaisesRegex(ValueError, 'color_space'):
+            ColorshiftColorNode().process(image, 6, color_space='lab')
 
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is not available')
     def test_all_nodes_on_cuda_with_cpu_auxiliary_inputs(self):
